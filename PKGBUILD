@@ -7,7 +7,7 @@ pkgname=(
   libinput-tools
 )
 pkgver=1.32.0
-pkgrel=1.1
+pkgrel=1.2
 pkgdesc="Input device management and event handling library"
 url="https://wayland.freedesktop.org/libinput/doc/latest/"
 arch=(x86_64)

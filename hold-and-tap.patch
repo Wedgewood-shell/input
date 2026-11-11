@@ -1,8 +1,56 @@
 diff --git a/src/evdev-mt-touchpad-gestures.c b/src/evdev-mt-touchpad-gestures.c
-index ae42b513..b0c161a3 100644
+index ae42b513..4efb15f3 100644
 --- a/src/evdev-mt-touchpad-gestures.c
 +++ b/src/evdev-mt-touchpad-gestures.c
-@@ -1375,10 +1375,13 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+@@ -122,7 +122,7 @@ static struct device_float_coords
+ tp_get_touches_delta(struct tp_dispatch *tp, bool average)
+ {
+ 	struct tp_touch *t;
+-	unsigned int i, nactive = 0;
++	unsigned int i, nactive = 0, nmoved = 0;
+ 	struct device_float_coords delta = { 0.0, 0.0 };
+ 
+ 	for (i = 0; i < tp->num_slots; i++) {
+@@ -138,16 +138,24 @@ tp_get_touches_delta(struct tp_dispatch *tp, bool average)
+ 
+ 			d = tp_get_delta(t);
+ 
+-			delta.x += d.x;
+-			delta.y += d.y;
++			if (d.x != 0 || d.y != 0) {
++				delta.x += d.x;
++				delta.y += d.y;
++				nmoved++;
++			}
+ 		}
+ 	}
+ 
+ 	if (!average || nactive == 0)
+ 		return delta;
+ 
+-	delta.x /= nactive;
+-	delta.y /= nactive;
++	if (nmoved > 0) {
++		delta.x /= nmoved;
++		delta.y /= nmoved;
++	} else {
++		delta.x /= nactive;
++		delta.y /= nactive;
++	}
+ 
+ 	return delta;
+ }
+@@ -190,6 +198,9 @@ tp_get_raw_pointer_motion(struct tp_dispatch *tp)
+ 	return raw;
+ }
+ 
++static bool
++tp_gesture_is_pinch(struct tp_dispatch *tp);
++
+ static bool
+ tp_has_pending_pointer_motion(struct tp_dispatch *tp,
+ 			      usec_t time,
+@@ -1375,10 +1386,13 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
  	double max_move = 4.0; /* max movement threshold in mm - ignore other touch */
  	bool is_hold_and_motion;
  
@@ -17,8 +65,47 @@ index ae42b513..b0c161a3 100644
  		if (!tp_has_pending_pointer_motion(tp, time, NULL))
  			return;
  
+@@ -1455,6 +1469,23 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 		return;
+ 	}
+ 
++	/* For 2-finger interaction: if either finger moved beyond threshold,
++	 * start scrolling (unless it's a pinch). This handles both fingers moving,
++	 * or one finger moving while the other acts as a stationary scroll modifier.
++	 */
++	if (tp->gesture.finger_count == 2 && (first_mm >= min_move || second_mm >= min_move)) {
++		if (usec_cmp(time,
++			     usec_add(tp->gesture.initial_time,
++				      DEFAULT_GESTURE_PINCH_TIMEOUT)) < 0 &&
++		    tp_gesture_is_pinch(tp)) {
++			tp_gesture_handle_event(tp, GESTURE_EVENT_PINCH_START, time);
++			return;
++		}
++
++		tp_gesture_handle_event(tp, GESTURE_EVENT_SCROLL_START, time);
++		return;
++	}
++
+ 	/* If one touch exceeds the max_move threshold while the other has not
+ 	 * yet passed the min_move threshold, there is either a resting thumb,
+ 	 * or the user is doing "one-finger-scroll," where one touch stays in
+@@ -2251,6 +2282,14 @@ tp_gesture_update_finger_state(struct tp_dispatch *tp, usec_t time)
+ 			tp_gesture_stop(tp, time);
+ 			tp->gesture.finger_count = 0;
+ 			tp->gesture.finger_count_pending = 0;
++		/* If switching from 2-finger scroll to 1 finger, stop scrolling
++		 * immediately so cursor motion resumes smoothly without lag.
++		 */
++		} else if (tp->gesture.state == GESTURE_STATE_SCROLL && active_touches == 1) {
++			tp_gesture_stop_twofinger_scroll(tp, time);
++			tp_gesture_cancel(tp, time);
++			tp->gesture.finger_count = 1;
++			tp->gesture.finger_count_pending = 0;
+ 			/* Immediately switch to new mode to avoid initial latency */
+ 		} else if (!tp_gesture_debounce_finger_changes(tp)) {
+ 			tp->gesture.finger_count = active_touches;
 diff --git a/src/evdev-mt-touchpad-tap.c b/src/evdev-mt-touchpad-tap.c
-index 565f2914..972e91df 100644
+index 565f2914..64f2f208 100644
 --- a/src/evdev-mt-touchpad-tap.c
 +++ b/src/evdev-mt-touchpad-tap.c
 @@ -29,7 +29,6 @@
@@ -29,6 +116,15 @@ index 565f2914..972e91df 100644
  #define DEFAULT_DRAG_TIMEOUT_PERIOD_BASE usec_from_millis(160)
  #define DEFAULT_DRAG_TIMEOUT_PERIOD_PERFINGER usec_from_millis(20)
  #define DEFAULT_DRAGLOCK_TIMEOUT_PERIOD usec_from_millis(300)
+@@ -1180,7 +1179,7 @@ tp_tap_handle_event(struct tp_dispatch *tp,
+ 				tap_state_to_str(tp->tap.state));
+ }
+ 
+-static bool
++bool
+ tp_tap_exceeds_motion_threshold(struct tp_dispatch *tp, struct tp_touch *t)
+ {
+ 	struct phys_coords mm =
 @@ -1256,6 +1255,12 @@ tp_tap_handle_state(struct tp_dispatch *tp, usec_t time)
  		if (t->state == TOUCH_HOVERING)
  			continue;
@@ -42,7 +138,7 @@ index 565f2914..972e91df 100644
  		if (t->palm.state != PALM_NONE) {
  			assert(!t->tap.is_palm);
  			t->tap.is_palm = true;
-@@ -1282,23 +1287,70 @@ tp_tap_handle_state(struct tp_dispatch *tp, usec_t time)
+@@ -1282,22 +1287,58 @@ tp_tap_handle_state(struct tp_dispatch *tp, usec_t time)
  			if (t->was_down) {
  				assert(tp->tap.nfingers_down >= 1);
  				tp->tap.nfingers_down--;
@@ -99,29 +195,36 @@ index 565f2914..972e91df 100644
  		} else if (tp->tap.state != TAP_STATE_IDLE &&
  			   tp_tap_exceeds_motion_threshold(tp, t)) {
 -			struct tp_touch *tmp;
-+			t->tap.state = TAP_TOUCH_STATE_DEAD;
- 
+-
 -			/* Any touch exceeding the threshold turns all
 -			 * touches into DEAD */
-+			bool any_tapping = false;
-+			struct tp_touch *tmp;
- 			tp_for_each_touch(tp, tmp) {
+-			tp_for_each_touch(tp, tmp) {
 -				if (tmp->tap.state == TAP_TOUCH_STATE_TOUCH)
 -					tmp->tap.state = TAP_TOUCH_STATE_DEAD;
-+				if (tmp->tap.state == TAP_TOUCH_STATE_TOUCH) {
-+					any_tapping = true;
-+					break;
-+				}
- 			}
- 
--			tp_tap_handle_event(tp, t, TAP_EVENT_MOTION, time);
-+			if (!any_tapping)
-+				tp_tap_handle_event(tp, t, TAP_EVENT_MOTION, time);
+-			}
+-
++			t->tap.state = TAP_TOUCH_STATE_DEAD;
+ 			tp_tap_handle_event(tp, t, TAP_EVENT_MOTION, time);
  		}
  	}
+diff --git a/src/evdev-mt-touchpad-thumb.c b/src/evdev-mt-touchpad-thumb.c
+index 876fe801..9020f60a 100644
+--- a/src/evdev-mt-touchpad-thumb.c
++++ b/src/evdev-mt-touchpad-thumb.c
+@@ -351,6 +351,11 @@ tp_thumb_update_multifinger(struct tp_dispatch *tp)
+ 	 * Proceed with pre-1.14.901 thumb detection.
+ 	 */
  
++	if (tp->scroll.method == LIBINPUT_CONFIG_SCROLL_2FG) {
++		tp_thumb_lift(tp);
++		return;
++	}
++
+ 	if (mm.y > SCROLL_MM_Y) {
+ 		if (tp->thumb.pinch_eligible)
+ 			tp_thumb_pinch(tp, first);
 diff --git a/src/evdev-mt-touchpad.c b/src/evdev-mt-touchpad.c
-index 81b803de..e58249c2 100644
+index 81b803de..a444ef1d 100644
 --- a/src/evdev-mt-touchpad.c
 +++ b/src/evdev-mt-touchpad.c
 @@ -368,6 +368,8 @@ tp_begin_touch(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
@@ -133,7 +236,7 @@ index 81b803de..e58249c2 100644
  	t->speed.exceeded_count = 0;
  	t->dwt.cumulative_distance_mm = 0.0;
  	t->dwt.distance_exceeded = false;
-@@ -795,11 +797,33 @@ tp_touch_active(const struct tp_dispatch *tp, const struct tp_touch *t)
+@@ -795,11 +797,36 @@ tp_touch_active(const struct tp_dispatch *tp, const struct tp_touch *t)
  bool
  tp_touch_active_for_gesture(const struct tp_dispatch *tp, const struct tp_touch *t)
  {
@@ -154,6 +257,9 @@ index 81b803de..e58249c2 100644
 +	 * finger continues moving the cursor smoothly without interruption.
 +	 */
 +	if (tp->tap.enabled && t->tap.state == TAP_TOUCH_STATE_TOUCH) {
++		if (tp_tap_exceeds_motion_threshold((struct tp_dispatch *)tp, (struct tp_touch *)t))
++			return true;
++
 +		usec_t now = tp->last_event_time;
 +		if (now.v >= t->initial_time.v &&
 +		    (now.v - t->initial_time.v) <= DEFAULT_TAP_TIMEOUT_PERIOD.v) {
@@ -172,7 +278,7 @@ index 81b803de..e58249c2 100644
  }
  
  static inline bool
-@@ -1847,6 +1871,7 @@ tp_apply_rotation(struct evdev_device *device)
+@@ -1847,6 +1874,7 @@ tp_apply_rotation(struct evdev_device *device)
  static void
  tp_handle_state(struct tp_dispatch *tp, usec_t time)
  {
@@ -181,7 +287,7 @@ index 81b803de..e58249c2 100644
  	tp_process_state(tp, time);
  	tp_post_events(tp, time);
 diff --git a/src/evdev-mt-touchpad.h b/src/evdev-mt-touchpad.h
-index 48375b7c..7db0ea6b 100644
+index 48375b7c..a2077103 100644
 --- a/src/evdev-mt-touchpad.h
 +++ b/src/evdev-mt-touchpad.h
 @@ -32,6 +32,8 @@
@@ -202,3 +308,13 @@ index 48375b7c..7db0ea6b 100644
  };
  
  static inline struct tp_dispatch *
+@@ -670,6 +674,9 @@ tp_touch_active(const struct tp_dispatch *tp, const struct tp_touch *t);
+ bool
+ tp_touch_active_for_gesture(const struct tp_dispatch *tp, const struct tp_touch *t);
+ 
++bool
++tp_tap_exceeds_motion_threshold(struct tp_dispatch *tp, struct tp_touch *t);
++
+ int
+ tp_tap_handle_state(struct tp_dispatch *tp, usec_t time);
+ 
