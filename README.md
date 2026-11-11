@@ -1,0 +1,24 @@
+# touchpad-enhancements
+
+This project maintains a custom build of `libinput` with enhanced touchpad behavior, including hold-and-tap support for multi-finger tapping while another finger is already resting or moving the mouse cursor.
+
+## Features
+
+- **2-Finger Tap while moving/holding**: When one finger is already on the trackpad (e.g. moving the cursor), tapping with a second finger triggers a 2-finger tap (**Right Click**).
+- **3-Finger Tap while moving/holding**: When one or two fingers are on the trackpad, tapping with an additional finger (or two) to reach 3 touches triggers a 3-finger tap (**Middle Click**).
+- **Uninterrupted Pointer Motion**: The moving finger's cursor velocity and trajectory continue smoothly without stutter or accidental scrolling while the secondary finger taps.
+- **Normal 2-Finger Gestures Preserved**: Moving both fingers together continues to engage standard two-finger scrolling.
+
+## Rebuilding & Updating
+
+1. To rebuild the package:
+   ```bash
+   cd ~/Projects/touchpad-enhancements
+   makepkg -s --skippgpcheck --noconfirm
+   ```
+2. Install the generated `.pkg.tar.zst` files:
+   ```bash
+   sudo pacman -U --noconfirm libinput-*.pkg.tar.zst
+   ```
+
+`libinput` and `libinput-tools` are added to `IgnorePkg` in `/etc/pacman.conf` so regular system updates (`pacman -Syu`) will not overwrite this package.

@@ -1,0 +1,204 @@
+diff --git a/src/evdev-mt-touchpad-gestures.c b/src/evdev-mt-touchpad-gestures.c
+index ae42b513..b0c161a3 100644
+--- a/src/evdev-mt-touchpad-gestures.c
++++ b/src/evdev-mt-touchpad-gestures.c
+@@ -1375,10 +1375,13 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 	double max_move = 4.0; /* max movement threshold in mm - ignore other touch */
+ 	bool is_hold_and_motion;
+ 
++	if (!first)
++		return;
++
+ 	first_moved = tp_gesture_mm_moved(tp, first);
+ 	first_mm = hypot(first_moved.x, first_moved.y);
+ 
+-	if (tp->gesture.finger_count == 1) {
++	if (tp->gesture.finger_count == 1 || !second) {
+ 		if (!tp_has_pending_pointer_motion(tp, time, NULL))
+ 			return;
+ 
+diff --git a/src/evdev-mt-touchpad-tap.c b/src/evdev-mt-touchpad-tap.c
+index 565f2914..972e91df 100644
+--- a/src/evdev-mt-touchpad-tap.c
++++ b/src/evdev-mt-touchpad-tap.c
+@@ -29,7 +29,6 @@
+ 
+ #include "evdev-mt-touchpad.h"
+ 
+-#define DEFAULT_TAP_TIMEOUT_PERIOD usec_from_millis(180)
+ #define DEFAULT_DRAG_TIMEOUT_PERIOD_BASE usec_from_millis(160)
+ #define DEFAULT_DRAG_TIMEOUT_PERIOD_PERFINGER usec_from_millis(20)
+ #define DEFAULT_DRAGLOCK_TIMEOUT_PERIOD usec_from_millis(300)
+@@ -1256,6 +1255,12 @@ tp_tap_handle_state(struct tp_dispatch *tp, usec_t time)
+ 		if (t->state == TOUCH_HOVERING)
+ 			continue;
+ 
++		if (t->tap.state == TAP_TOUCH_STATE_TOUCH &&
++		    time.v > t->initial_time.v &&
++		    (time.v - t->initial_time.v) > DEFAULT_TAP_TIMEOUT_PERIOD.v) {
++			t->tap.state = TAP_TOUCH_STATE_DEAD;
++		}
++
+ 		if (t->palm.state != PALM_NONE) {
+ 			assert(!t->tap.is_palm);
+ 			t->tap.is_palm = true;
+@@ -1282,23 +1287,70 @@ tp_tap_handle_state(struct tp_dispatch *tp, usec_t time)
+ 			if (t->was_down) {
+ 				assert(tp->tap.nfingers_down >= 1);
+ 				tp->tap.nfingers_down--;
+-				tp_tap_handle_event(tp, t, TAP_EVENT_RELEASE, time);
++
++				bool handled_multi = false;
++				if (!tp_tap_dragging(tp) &&
++				    t->tap.state == TAP_TOUCH_STATE_TOUCH &&
++				    !t->tap.is_thumb && !t->tap.is_palm) {
++					if (time.v >= t->initial_time.v &&
++					    (time.v - t->initial_time.v) <= DEFAULT_TAP_TIMEOUT_PERIOD.v) {
++						int other_fingers = 0;
++						struct tp_touch *tmp;
++						tp_for_each_touch(tp, tmp) {
++							if (tmp == t)
++								continue;
++							if (tmp->tap.is_thumb || tmp->tap.is_palm)
++								continue;
++							if (tmp->state == TOUCH_BEGIN ||
++							    tmp->state == TOUCH_UPDATE ||
++							    (tmp->state == TOUCH_END &&
++							     tmp->tap.state == TAP_TOUCH_STATE_TOUCH)) {
++								other_fingers++;
++							}
++						}
++
++						int total_fingers = 1 + other_fingers;
++						if (total_fingers == 2 || total_fingers == 3) {
++							tp_tap_notify(tp,
++								      t->initial_time,
++								      total_fingers,
++								      LIBINPUT_BUTTON_STATE_PRESSED);
++							tp_tap_notify(tp,
++								      time,
++								      total_fingers,
++								      LIBINPUT_BUTTON_STATE_RELEASED);
++
++							tp_for_each_touch(tp, tmp) {
++								tmp->tap.state = TAP_TOUCH_STATE_DEAD;
++							}
++							tp->tap.state = TAP_STATE_DEAD;
++							tp_tap_clear_timer(tp);
++							handled_multi = true;
++						}
++					}
++				}
++
++				if (!handled_multi)
++					tp_tap_handle_event(tp, t, TAP_EVENT_RELEASE, time);
+ 			}
+ 			t->tap.state = TAP_TOUCH_STATE_IDLE;
+ 		} else if (tp->tap.state != TAP_STATE_IDLE && tp_thumb_ignored(tp, t)) {
+ 			tp_tap_handle_event(tp, t, TAP_EVENT_THUMB, time);
+ 		} else if (tp->tap.state != TAP_STATE_IDLE &&
+ 			   tp_tap_exceeds_motion_threshold(tp, t)) {
+-			struct tp_touch *tmp;
++			t->tap.state = TAP_TOUCH_STATE_DEAD;
+ 
+-			/* Any touch exceeding the threshold turns all
+-			 * touches into DEAD */
++			bool any_tapping = false;
++			struct tp_touch *tmp;
+ 			tp_for_each_touch(tp, tmp) {
+-				if (tmp->tap.state == TAP_TOUCH_STATE_TOUCH)
+-					tmp->tap.state = TAP_TOUCH_STATE_DEAD;
++				if (tmp->tap.state == TAP_TOUCH_STATE_TOUCH) {
++					any_tapping = true;
++					break;
++				}
+ 			}
+ 
+-			tp_tap_handle_event(tp, t, TAP_EVENT_MOTION, time);
++			if (!any_tapping)
++				tp_tap_handle_event(tp, t, TAP_EVENT_MOTION, time);
+ 		}
+ 	}
+ 
+diff --git a/src/evdev-mt-touchpad.c b/src/evdev-mt-touchpad.c
+index 81b803de..e58249c2 100644
+--- a/src/evdev-mt-touchpad.c
++++ b/src/evdev-mt-touchpad.c
+@@ -368,6 +368,8 @@ tp_begin_touch(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
+ 	t->palm.time = time;
+ 	t->tap.is_thumb = false;
+ 	t->tap.is_palm = false;
++	t->tap.state = TAP_TOUCH_STATE_TOUCH;
++	t->tap.initial = t->point;
+ 	t->speed.exceeded_count = 0;
+ 	t->dwt.cumulative_distance_mm = 0.0;
+ 	t->dwt.distance_exceeded = false;
+@@ -795,11 +797,33 @@ tp_touch_active(const struct tp_dispatch *tp, const struct tp_touch *t)
+ bool
+ tp_touch_active_for_gesture(const struct tp_dispatch *tp, const struct tp_touch *t)
+ {
+-	return (t->state == TOUCH_BEGIN || t->state == TOUCH_UPDATE) &&
+-	       t->palm.state == PALM_NONE && !t->pinned.is_pinned &&
+-	       !tp_thumb_ignored_for_gesture(tp, t) && tp_button_touch_active(tp, t) &&
+-	       tp_edge_scroll_touch_active(tp, t) &&
+-	       tp_circular_scroll_touch_active(tp, t);
++	if ((t->state != TOUCH_BEGIN && t->state != TOUCH_UPDATE) ||
++	    t->palm.state != PALM_NONE || t->pinned.is_pinned ||
++	    tp_thumb_ignored_for_gesture(tp, t) || !tp_button_touch_active(tp, t) ||
++	    !tp_edge_scroll_touch_active(tp, t) ||
++	    !tp_circular_scroll_touch_active(tp, t))
++		return false;
++
++	/* If tap is enabled and this touch is a stationary secondary tap candidate,
++	 * keep it inactive for gestures (e.g. 2-finger scroll) so the primary moving
++	 * finger continues moving the cursor smoothly without interruption.
++	 */
++	if (tp->tap.enabled && t->tap.state == TAP_TOUCH_STATE_TOUCH) {
++		usec_t now = tp->last_event_time;
++		if (now.v >= t->initial_time.v &&
++		    (now.v - t->initial_time.v) <= DEFAULT_TAP_TIMEOUT_PERIOD.v) {
++			struct tp_touch *tmp;
++			tp_for_each_touch(tp, tmp) {
++				if (tmp != t &&
++				    (tmp->state == TOUCH_BEGIN || tmp->state == TOUCH_UPDATE) &&
++				    tmp->tap.state == TAP_TOUCH_STATE_DEAD) {
++					return false;
++				}
++			}
++		}
++	}
++
++	return true;
+ }
+ 
+ static inline bool
+@@ -1847,6 +1871,7 @@ tp_apply_rotation(struct evdev_device *device)
+ static void
+ tp_handle_state(struct tp_dispatch *tp, usec_t time)
+ {
++	tp->last_event_time = time;
+ 	tp_pre_process_state(tp, time);
+ 	tp_process_state(tp, time);
+ 	tp_post_events(tp, time);
+diff --git a/src/evdev-mt-touchpad.h b/src/evdev-mt-touchpad.h
+index 48375b7c..7db0ea6b 100644
+--- a/src/evdev-mt-touchpad.h
++++ b/src/evdev-mt-touchpad.h
+@@ -32,6 +32,8 @@
+ #define TOUCHPAD_HISTORY_LENGTH 4
+ #define TOUCHPAD_MIN_SAMPLES 4
+ 
++#define DEFAULT_TAP_TIMEOUT_PERIOD usec_from_millis(180)
++
+ /* Convert mm to a distance normalized to DEFAULT_MOUSE_DPI */
+ #define TP_MM_TO_DPI_NORMALIZED(mm) (DEFAULT_MOUSE_DPI/25.4 * mm)
+ 
+@@ -590,6 +592,8 @@ struct tp_dispatch {
+ 		struct evdev_device *tablet_device;
+ 		bool tablet_left_handed_state;
+ 	} left_handed;
++
++	usec_t last_event_time;
+ };
+ 
+ static inline struct tp_dispatch *
