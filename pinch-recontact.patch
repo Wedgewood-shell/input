@@ -1,0 +1,89 @@
+diff --git a/src/evdev-mt-touchpad-gestures.c b/src/evdev-mt-touchpad-gestures.c
+index 4efb15f..cbc00f3 100644
+--- a/src/evdev-mt-touchpad-gestures.c
++++ b/src/evdev-mt-touchpad-gestures.c
+@@ -1433,6 +1433,26 @@ tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
+ 	second_moved = tp_gesture_mm_moved(tp, second);
+ 	second_mm = hypot(second_moved.x, second_moved.y);
+ 
++	/* A returning contact can restart an already recognized three-finger
++	 * pinch by itself. Require a change in separation, not just motion. */
++	if (tp->gesture.pinch_recontact_pair && tp->gesture.finger_count == 3 &&
++	    first_mm < min_move && second_mm >= min_move) {
++		struct phys_coords before = evdev_device_unit_delta_to_mm(
++			tp->device, &((struct device_coords){
++				second->gesture.initial.x - first->gesture.initial.x,
++				second->gesture.initial.y - first->gesture.initial.y,
++			}));
++		struct phys_coords now = evdev_device_unit_delta_to_mm(
++			tp->device, &((struct device_coords){
++				second->point.x - first->point.x,
++				second->point.y - first->point.y,
++			}));
++		if (fabs(hypot(now.x, now.y) - hypot(before.x, before.y)) >= min_move) {
++			tp_gesture_handle_event(tp, GESTURE_EVENT_PINCH_START, time);
++			return;
++		}
++	}
++
+ 	delta.x = abs(first->point.x - second->point.x);
+ 	delta.y = abs(first->point.y - second->point.y);
+ 	distance_mm = evdev_device_unit_delta_to_mm(tp->device, &delta);
+@@ -1612,6 +1632,7 @@ tp_gesture_handle_state_none(struct tp_dispatch *tp, usec_t time)
+ 	unsigned int i;
+ 
+ 	ntouches = tp_gesture_get_active_touches(tp, touches, 4);
++	tp->gesture.pinch_recontact_pair = false;
+ 
+ 	first = touches[0];
+ 	second = touches[1];
+@@ -1655,10 +1676,22 @@ tp_gesture_handle_state_none(struct tp_dispatch *tp, usec_t time)
+ 		for (i = 1; i < ntouches && i < tp->num_slots; i++) {
+ 			if (touches[i]->point.y < first->point.y)
+ 				first = touches[i];
+-			else if (touches[i]->point.y >= second->point.y)
++			if (touches[i]->point.y >= second->point.y)
+ 				second = touches[i];
+ 		}
+ 
++		if (tp->gesture.pinch_recontact && ntouches == 3 && tp->num_slots >= 3) {
++			struct tp_touch *newest = touches[0];
++			for (i = 1; i < ntouches; i++) {
++				if (usec_cmp(touches[i]->initial_time, newest->initial_time) > 0)
++					newest = touches[i];
++			}
++			if (newest != first) {
++				second = newest;
++				tp->gesture.pinch_recontact_pair = true;
++			}
++		}
++
+ 		if (first == second)
+ 			return;
+ 	}
+@@ -2276,6 +2309,12 @@ tp_gesture_update_finger_state(struct tp_dispatch *tp, usec_t time)
+ 			active_touches++;
+ 	}
+ 
++	if (active_touches < 2 || active_touches > 3)
++		tp->gesture.pinch_recontact = false;
++	else if (active_touches == 2 && tp->gesture.finger_count == 3 &&
++		 tp->gesture.state == GESTURE_STATE_PINCH)
++		tp->gesture.pinch_recontact = true;
++
+ 	if (active_touches != tp->gesture.finger_count) {
+ 		/* If all fingers are lifted immediately end the gesture */
+ 		if (active_touches == 0) {
+diff --git a/src/evdev-mt-touchpad.h b/src/evdev-mt-touchpad.h
+index a207710..d8cb334 100644
+--- a/src/evdev-mt-touchpad.h
++++ b/src/evdev-mt-touchpad.h
+@@ -382,6 +382,8 @@ struct tp_dispatch {
+ 		struct libinput_timer finger_count_switch_timer;
+ 		enum tp_gesture_state state;
+ 		struct tp_touch *touches[2];
++		bool pinch_recontact;
++		bool pinch_recontact_pair;
+ 		usec_t initial_time;
+ 		double initial_distance;
+ 		double prev_scale;

@@ -11,6 +11,7 @@ This project maintains a custom build of `libinput` with enhanced touchpad behav
 - **Stationary Modifier Scrolling**: With one finger held down on the trackpad (acting as a scroll modifier), moving the second finger scrolls at full speed.
 - **Instant Return to Pointer Motion**: Lifting either finger during a two-finger scroll immediately stops scrolling and returns control to single-finger cursor movement.
 - **Normal 2-Finger Gestures Preserved**: Moving both fingers together continues to engage standard two-finger scrolling, and pinch-to-zoom remains fully functional.
+- **Three-Finger Pinch Recontact**: After an active three-finger pinch drops to two contacts, the returning contact can start a new three-finger pinch by changing its distance from a stationary finger. Two-contact gestures still use the normal recognizer.
 
 ## Rebuilding & Updating
 
@@ -21,7 +22,7 @@ This project maintains a custom build of `libinput` with enhanced touchpad behav
    ```
 2. Install the generated `.pkg.tar.zst` files:
    ```bash
-   sudo pacman -U --noconfirm libinput-*.pkg.tar.zst
+   sudo pacman -U libinput-1.32.0-1.3-x86_64.pkg.tar.zst libinput-tools-1.32.0-1.3-x86_64.pkg.tar.zst
    ```
 
 `libinput` and `libinput-tools` are added to `IgnorePkg` in `/etc/pacman.conf` so regular system updates (`pacman -Syu`) will not overwrite this package.
