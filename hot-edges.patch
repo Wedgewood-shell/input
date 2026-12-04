@@ -1,0 +1,327 @@
+diff --git a/src/evdev-mt-touchpad.c b/src/evdev-mt-touchpad.c
+index a444ef1d..36409900 100644
+--- a/src/evdev-mt-touchpad.c
++++ b/src/evdev-mt-touchpad.c
+@@ -1815,6 +1815,193 @@ tp_post_process_state(struct tp_dispatch *tp, usec_t time)
+ 	tp_button_post_process_state(tp);
+ }
+ 
++enum hot_edge_phase { HOT_EDGE_OFF, HOT_EDGE_ACTIVE, HOT_EDGE_LINGER, HOT_EDGE_PENDING };
++
++#define HOT_EDGE_HOLD usec_from_millis(250)
++#define HOT_EDGE_GRACE usec_from_millis(1200)
++#define HOT_EDGE_REPEAT usec_from_millis(60)
++
++static void
++tp_hot_edge_emit(struct tp_dispatch *tp, int steps, enum hot_edge_phase phase)
++{
++	if (tp->hot_edges.event)
++		tp->hot_edges.event(tp->hot_edges.edge, steps, phase);
++	else if (steps && tp->hot_edges.volume)
++		tp->hot_edges.volume(steps);
++}
++
++static void
++tp_hot_edge_reset(struct tp_dispatch *tp)
++{
++	if (tp->hot_edges.touch || tp->hot_edges.lingering)
++		tp_hot_edge_emit(tp, 0, HOT_EDGE_OFF);
++	if (tp->hot_edges.timer_initialized)
++		libinput_timer_cancel(&tp->hot_edges.timer);
++	tp->hot_edges.touch = NULL;
++	tp->hot_edges.active = false;
++	tp->hot_edges.lingering = false;
++	tp->hot_edges.armed = false;
++	tp->hot_edges.repeat = 0;
++}
++
++static void
++tp_hot_edge_timeout(usec_t now, void *data)
++{
++	struct tp_dispatch *tp = data;
++	if (tp->hot_edges.lingering || tp->device->is_suspended ||
++	    tp->dwt.keyboard_active || tp->palm.trackpoint_active) {
++		tp_hot_edge_reset(tp);
++	} else if (tp->hot_edges.active && tp->hot_edges.repeat) {
++		tp_hot_edge_emit(tp, tp->hot_edges.repeat, HOT_EDGE_ACTIVE);
++		libinput_timer_set(&tp->hot_edges.timer, usec_add(now, HOT_EDGE_REPEAT));
++	} else if (tp->hot_edges.touch && !tp->hot_edges.armed) {
++		tp->hot_edges.armed = true;
++		tp_hot_edge_emit(tp, 0, HOT_EDGE_ACTIVE);
++	}
++}
++
++static bool
++tp_hot_edge_motion(struct tp_dispatch *tp, usec_t time)
++{
++	if (!tp->hot_edges.mask)
++		return false;
++
++	struct tp_touch *t = NULL;
++	struct tp_touch *candidate;
++	if (tp->nfingers_down == 1) {
++		tp_for_each_touch(tp, candidate) {
++			if (candidate->state == TOUCH_BEGIN || candidate->state == TOUCH_UPDATE) {
++				t = candidate;
++				break;
++			}
++		}
++	}
++	/* Ignore libinput's position-only palm classification for hot edges.
++	 * Keep hardware palm, pressure, typing, and trackpoint rejection. */
++	if (tp->nfingers_down == 0 && !tp->buttons.state &&
++	    !tp->palm.trackpoint_active && !tp->dwt.keyboard_active) {
++		if (tp->hot_edges.armed) {
++			tp->hot_edges.armed = false;
++			tp->hot_edges.active = false;
++			tp->hot_edges.repeat = 0;
++			tp->hot_edges.lingering = true;
++			tp_hot_edge_emit(tp, 0, HOT_EDGE_LINGER);
++			libinput_timer_set(&tp->hot_edges.timer, usec_add(time, HOT_EDGE_GRACE));
++		} else if (tp->hot_edges.touch) {
++			tp_hot_edge_reset(tp);
++		}
++		tp->hot_edges.touch = NULL;
++		return false;
++	}
++	if (!t || (t->palm.state != PALM_NONE && t->palm.state != PALM_EDGE) ||
++	    tp->palm.trackpoint_active || tp->dwt.keyboard_active ||
++	    tp->buttons.state || tp_tap_dragging(tp)) {
++		tp_hot_edge_reset(tp);
++		return false;
++	}
++
++	const struct input_absinfo *x = tp->device->abs.absinfo_x;
++	const struct input_absinfo *y = tp->device->abs.absinfo_y;
++	if (t->state == TOUCH_BEGIN) {
++		// Do not turn the remainder of a multi-finger stroke into a hot edge.
++		tp->hot_edges.touch = NULL;
++		if (tp->old_nfingers_down != 0)
++			return false;
++		double distance[] = {
++			(t->point.x - x->minimum) / (double)x->resolution,
++			(x->maximum - t->point.x) / (double)x->resolution,
++			(t->point.y - y->minimum) / (double)y->resolution,
++			(y->maximum - t->point.y) / (double)y->resolution,
++		};
++		/* A returning finger need not land as precisely as a fresh gesture. */
++		if (tp->hot_edges.lingering && distance[tp->hot_edges.edge] <= 14.0) {
++			libinput_timer_cancel(&tp->hot_edges.timer);
++			tp->hot_edges.lingering = false;
++			tp->hot_edges.armed = true;
++			tp->hot_edges.active = true;
++			tp->hot_edges.touch = t;
++			tp->hot_edges.anchor = t->point;
++			tp->hot_edges.consumed = 0;
++			tp_hot_edge_emit(tp, 0, HOT_EDGE_ACTIVE);
++			tp_gesture_cancel(tp, time);
++			/* Don't start repeating just because the finger landed at an endpoint. */
++			goto activated;
++		}
++		if (tp->hot_edges.lingering)
++			tp_hot_edge_reset(tp);
++		/* The reported point is the finger's center, not its outer edge. */
++		double best = 9.0;
++		for (unsigned int i = 0; i < 4; i++) {
++			if ((tp->hot_edges.mask & (1u << i)) && distance[i] <= best) {
++				best = distance[i];
++				tp->hot_edges.edge = i;
++				tp->hot_edges.touch = t;
++			}
++		}
++		tp->hot_edges.anchor = t->point;
++		tp->hot_edges.active = false;
++		tp->hot_edges.consumed = 0;
++		if (tp->hot_edges.touch) {
++			tp_hot_edge_emit(tp, 0, HOT_EDGE_PENDING);
++			libinput_timer_set(&tp->hot_edges.timer, usec_add(time, HOT_EDGE_HOLD));
++		}
++	}
++	if (tp->hot_edges.touch != t)
++		return false;
++
++	struct phys_coords delta = tp_phys_delta(tp, device_delta(t->point, tp->hot_edges.anchor));
++	bool vertical = tp->hot_edges.edge < 2;
++	double along = vertical ? -delta.y : delta.x;
++	double across = vertical ? delta.x : delta.y;
++	if (!tp->hot_edges.active) {
++		if (!tp->hot_edges.armed) {
++			if (usec_cmp(time, usec_add(t->initial_time, HOT_EDGE_HOLD)) < 0) {
++				if (hypot(delta.x, delta.y) > 3.0)
++					tp_hot_edge_reset(tp);
++				return false;
++			}
++			libinput_timer_cancel(&tp->hot_edges.timer);
++			tp->hot_edges.armed = true;
++			tp_hot_edge_emit(tp, 0, HOT_EDGE_ACTIVE);
++		}
++		if (fabs(across) > 4.5 && fabs(across) >= fabs(along)) {
++			tp_hot_edge_reset(tp);
++			return false;
++		}
++		if (fabs(along) < 3.0 || fabs(along) <= fabs(across))
++			return false;
++		tp->hot_edges.active = true;
++		tp_edge_scroll_stop_events(tp, time);
++		tp_circular_scroll_stop_events(tp, time);
++		tp_gesture_cancel(tp, time);
++	}
++
++	int steps = (int)((along - tp->hot_edges.consumed) / 3.0);
++	if (steps) {
++		tp->hot_edges.consumed += steps * 3.0;
++		tp_hot_edge_emit(tp, steps, HOT_EDGE_ACTIVE);
++	}
++
++	double low = vertical ? (t->point.y - y->minimum) / (double)y->resolution
++	                      : (t->point.x - x->minimum) / (double)x->resolution;
++	double high = vertical ? (y->maximum - t->point.y) / (double)y->resolution
++	                       : (x->maximum - t->point.x) / (double)x->resolution;
++	/* Match the direction of the slide; don't repeat while pulling away. */
++	int end = low <= 8.0 ? (vertical ? 1 : -1) : high <= 8.0 ? (vertical ? -1 : 1) : 0;
++	int repeat = !end || (steps && steps * end < 0) ? 0 :
++	             (steps * end > 0 || tp->hot_edges.repeat == end) ? end : 0;
++	if (repeat != tp->hot_edges.repeat) {
++		tp->hot_edges.repeat = repeat;
++		if (repeat)
++			libinput_timer_set(&tp->hot_edges.timer, usec_add(time, HOT_EDGE_REPEAT));
++		else
++			libinput_timer_cancel(&tp->hot_edges.timer);
++	}
++activated:
++	t->tap.state = TAP_TOUCH_STATE_DEAD;
++	return true;
++}
++
+ static void
+ tp_post_events(struct tp_dispatch *tp, usec_t time)
+ {
+@@ -1822,12 +2009,16 @@ tp_post_events(struct tp_dispatch *tp, usec_t time)
+ 
+ 	/* Only post (top) button events while suspended */
+ 	if (tp->device->is_suspended) {
++		tp_hot_edge_reset(tp);
+ 		tp_post_button_events(tp, time);
+ 		return;
+ 	}
+ 
++	bool hot_edge = tp_hot_edge_motion(tp, time);
+ 	ignore_motion |= tp_tap_handle_state(tp, time);
+ 	ignore_motion |= tp_post_button_events(tp, time);
++	if (hot_edge)
++		return;
+ 
+ 	if (tp->palm.trackpoint_active || tp->dwt.keyboard_active) {
+ 		tp_edge_scroll_stop_events(tp, time);
+@@ -2022,6 +2213,9 @@ tp_interface_destroy(struct evdev_dispatch *dispatch)
+ {
+ 	struct tp_dispatch *tp = tp_dispatch(dispatch);
+ 
++	tp_hot_edge_reset(tp);
++	if (tp->hot_edges.timer_initialized)
++		libinput_timer_destroy(&tp->hot_edges.timer);
+ 	libinput_timer_destroy(&tp->arbitration.arbitration_timer);
+ 	libinput_timer_destroy(&tp->palm.trackpoint_timer);
+ 	libinput_timer_destroy(&tp->dwt.keyboard_timer);
+@@ -2043,6 +2237,7 @@ tp_release_fake_touches(struct tp_dispatch *tp)
+ static void
+ tp_clear_state(struct tp_dispatch *tp)
+ {
++	tp_hot_edge_reset(tp);
+ 	usec_t now = libinput_now(tp_libinput_context(tp));
+ 	struct tp_touch *t;
+ 
+@@ -2944,6 +3139,54 @@ tp_interface_disable_feature(struct evdev_dispatch *dispatch,
+ 	}
+ }
+ 
++static struct evdev_dispatch_interface tp_interface;
++
++/* Private Wedgewood extension. The callback must not re-enter libinput. */
++LIBINPUT_EXPORT void
++libinput_wedgewood_config_hot_edges_v1(struct libinput_device *device,
++                                      unsigned int mask,
++                                      void (*volume)(int));
++
++LIBINPUT_EXPORT void
++libinput_wedgewood_config_hot_edges_v1(struct libinput_device *device,
++                                      unsigned int mask,
++                                      void (*volume)(int))
++{
++	struct evdev_device *evdev = evdev_device(device);
++	if (!evdev->dispatch || evdev->dispatch->interface != &tp_interface)
++		return;
++
++	struct tp_dispatch *tp = tp_dispatch(evdev->dispatch);
++	tp_hot_edge_reset(tp);
++	if (!tp->hot_edges.timer_initialized) {
++		libinput_timer_init(&tp->hot_edges.timer, tp_libinput_context(tp),
++		                    "hot-edge", tp_hot_edge_timeout, tp);
++		tp->hot_edges.timer_initialized = true;
++	}
++	tp->hot_edges.mask = volume ? mask & 0xf : 0;
++	tp->hot_edges.volume = volume;
++	tp->hot_edges.event = NULL;
++}
++
++LIBINPUT_EXPORT void
++libinput_wedgewood_config_hot_edges_v2(struct libinput_device *device,
++                                      unsigned int mask,
++                                      void (*event)(unsigned int, int, unsigned int));
++
++LIBINPUT_EXPORT void
++libinput_wedgewood_config_hot_edges_v2(struct libinput_device *device,
++                                      unsigned int mask,
++                                      void (*event)(unsigned int, int, unsigned int))
++{
++	libinput_wedgewood_config_hot_edges_v1(device, 0, NULL);
++	struct evdev_device *evdev = evdev_device(device);
++	if (!evdev->dispatch || evdev->dispatch->interface != &tp_interface)
++		return;
++	struct tp_dispatch *tp = tp_dispatch(evdev->dispatch);
++	tp->hot_edges.mask = event ? mask & 0xf : 0;
++	tp->hot_edges.event = event;
++}
++
+ static struct evdev_dispatch_interface tp_interface = {
+ 	.process = tp_interface_process,
+ 	.suspend = tp_interface_suspend,
+diff --git a/src/evdev-mt-touchpad.h b/src/evdev-mt-touchpad.h
+index d8cb3341..87b4718d 100644
+--- a/src/evdev-mt-touchpad.h
++++ b/src/evdev-mt-touchpad.h
+@@ -596,6 +596,21 @@ struct tp_dispatch {
+ 	} left_handed;
+ 
+ 	usec_t last_event_time;
++	struct {
++		unsigned int mask;
++		void (*volume)(int);
++		void (*event)(unsigned int, int, unsigned int);
++		struct libinput_timer timer;
++		bool timer_initialized;
++		bool lingering;
++		bool armed;
++		int repeat;
++		struct tp_touch *touch;
++		struct device_coords anchor;
++		unsigned int edge;
++		bool active;
++		double consumed;
++	} hot_edges;
+ };
+ 
+ static inline struct tp_dispatch *
+diff --git a/src/libinput.sym b/src/libinput.sym
+index 8c14810e..69792e47 100644
+--- a/src/libinput.sym
++++ b/src/libinput.sym
+@@ -390,3 +390,8 @@ LIBINPUT_1.31 {
+ 	libinput_device_config_dwtp_set_timeout;
+ 	libinput_tablet_tool_get_name;
+ } LIBINPUT_1.30;
++
++LIBINPUT_WEDGEWOOD_1 {
++	libinput_wedgewood_config_hot_edges_v1;
++	libinput_wedgewood_config_hot_edges_v2;
++} LIBINPUT_1.31;

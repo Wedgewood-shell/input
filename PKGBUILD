@@ -7,7 +7,7 @@ pkgname=(
   libinput-tools
 )
 pkgver=1.32.0
-pkgrel=1.3
+pkgrel=1.7
 pkgdesc="Input device management and event handling library"
 url="https://wayland.freedesktop.org/libinput/doc/latest/"
 arch=(x86_64)
@@ -41,11 +41,13 @@ source=(
   "git+https://gitlab.freedesktop.org/libinput/libinput.git?signed#tag=$pkgver"
   "hold-and-tap.patch"
   "pinch-recontact.patch"
+  "hot-edges.patch"
 )
 b2sums=(
   '0282e8b3c5b1cd1ac68c0b5d9dba67f60c69e747d28bef5eb911e60687238b0beb7ceb2dac6cad80ad511f8eb8ee461cc58964cbbd529c57b28872ed7666dd71'
   'SKIP'
   '655ca00e1e4d3d59b83244947b877702117c24a559aa078f90476c3f801d3398fa7a580050b5a7b960fcd47bdfe48fd4dcf8302a4bd35d8f1dc7299e3b2da1c2'
+  'ad83a2c705b0ae015c3e2480c6e177d8f4aea318e3f242e54b39fd7a1f354ed76507dd4a185c379099ea6532c92d9a37b0dcd539727f50866a3ce09359cb0a7d'
 )
 validpgpkeys=(
   3C2C43D9447D5938EF4551EBE23B7E70B467F0BF # Peter Hutterer (Who-T) <office@who-t.net>
@@ -55,6 +57,7 @@ prepare() {
   cd libinput
   patch -Np1 -i "$srcdir/hold-and-tap.patch"
   patch -Np1 -i "$srcdir/pinch-recontact.patch"
+  patch -Np1 -i "$srcdir/hot-edges.patch"
 }
 
 build() {
