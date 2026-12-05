@@ -1,12 +1,14 @@
 diff --git a/src/evdev-mt-touchpad.c b/src/evdev-mt-touchpad.c
-index a444ef1d..36409900 100644
+index a444ef1d..59ee0118 100644
 --- a/src/evdev-mt-touchpad.c
 +++ b/src/evdev-mt-touchpad.c
-@@ -1815,6 +1815,193 @@ tp_post_process_state(struct tp_dispatch *tp, usec_t time)
+@@ -1815,6 +1815,215 @@ tp_post_process_state(struct tp_dispatch *tp, usec_t time)
  	tp_button_post_process_state(tp);
  }
  
-+enum hot_edge_phase { HOT_EDGE_OFF, HOT_EDGE_ACTIVE, HOT_EDGE_LINGER, HOT_EDGE_PENDING };
++enum hot_edge_phase {
++	HOT_EDGE_OFF, HOT_EDGE_ACTIVE, HOT_EDGE_LINGER, HOT_EDGE_PENDING, HOT_EDGE_POSITION
++};
 +
 +#define HOT_EDGE_HOLD usec_from_millis(250)
 +#define HOT_EDGE_GRACE usec_from_millis(1200)
@@ -96,6 +98,7 @@ index a444ef1d..36409900 100644
 +	if (t->state == TOUCH_BEGIN) {
 +		// Do not turn the remainder of a multi-finger stroke into a hot edge.
 +		tp->hot_edges.touch = NULL;
++		tp->hot_edges.last_fraction = 0;
 +		if (tp->old_nfingers_down != 0)
 +			return false;
 +		double distance[] = {
@@ -167,6 +170,25 @@ index a444ef1d..36409900 100644
 +		tp_gesture_cancel(tp, time);
 +	}
 +
++	if (tp->hot_edges.absolute) {
++		const struct input_absinfo *axis = vertical ? y : x;
++		int anchor = vertical ? tp->hot_edges.anchor.y : tp->hot_edges.anchor.x;
++		int position = vertical ? t->point.y : t->point.x;
++		int delta = position - anchor;
++		int extent = delta < 0 ? anchor - axis->minimum : axis->maximum - anchor;
++		/* The touch centroid need not reach the last sensor unit. Keep at
++		 * least half of the available travel for adjustment near corners. */
++		double travel = extent - fmin(2.0 * axis->resolution, extent / 2.0);
++		int fraction = travel > 0 ? lround(fmin(1.0, fabs((double)delta) / travel) * 10000) : 0;
++		if ((delta < 0) != vertical)
++			fraction = -fraction;
++		if (fraction != tp->hot_edges.last_fraction) {
++			tp->hot_edges.last_fraction = fraction;
++			tp_hot_edge_emit(tp, fraction, HOT_EDGE_POSITION);
++		}
++		goto activated;
++	}
++
 +	int steps = (int)((along - tp->hot_edges.consumed) / 3.0);
 +	if (steps) {
 +		tp->hot_edges.consumed += steps * 3.0;
@@ -196,7 +218,7 @@ index a444ef1d..36409900 100644
  static void
  tp_post_events(struct tp_dispatch *tp, usec_t time)
  {
-@@ -1822,12 +2009,16 @@ tp_post_events(struct tp_dispatch *tp, usec_t time)
+@@ -1822,12 +2031,16 @@ tp_post_events(struct tp_dispatch *tp, usec_t time)
  
  	/* Only post (top) button events while suspended */
  	if (tp->device->is_suspended) {
@@ -213,7 +235,7 @@ index a444ef1d..36409900 100644
  
  	if (tp->palm.trackpoint_active || tp->dwt.keyboard_active) {
  		tp_edge_scroll_stop_events(tp, time);
-@@ -2022,6 +2213,9 @@ tp_interface_destroy(struct evdev_dispatch *dispatch)
+@@ -2022,6 +2235,9 @@ tp_interface_destroy(struct evdev_dispatch *dispatch)
  {
  	struct tp_dispatch *tp = tp_dispatch(dispatch);
  
@@ -223,7 +245,7 @@ index a444ef1d..36409900 100644
  	libinput_timer_destroy(&tp->arbitration.arbitration_timer);
  	libinput_timer_destroy(&tp->palm.trackpoint_timer);
  	libinput_timer_destroy(&tp->dwt.keyboard_timer);
-@@ -2043,6 +2237,7 @@ tp_release_fake_touches(struct tp_dispatch *tp)
+@@ -2043,6 +2259,7 @@ tp_release_fake_touches(struct tp_dispatch *tp)
  static void
  tp_clear_state(struct tp_dispatch *tp)
  {
@@ -231,7 +253,7 @@ index a444ef1d..36409900 100644
  	usec_t now = libinput_now(tp_libinput_context(tp));
  	struct tp_touch *t;
  
-@@ -2944,6 +3139,54 @@ tp_interface_disable_feature(struct evdev_dispatch *dispatch,
+@@ -2944,6 +3161,73 @@ tp_interface_disable_feature(struct evdev_dispatch *dispatch,
  	}
  }
  
@@ -262,6 +284,7 @@ index a444ef1d..36409900 100644
 +	tp->hot_edges.mask = volume ? mask & 0xf : 0;
 +	tp->hot_edges.volume = volume;
 +	tp->hot_edges.event = NULL;
++	tp->hot_edges.absolute = false;
 +}
 +
 +LIBINPUT_EXPORT void
@@ -283,14 +306,32 @@ index a444ef1d..36409900 100644
 +	tp->hot_edges.event = event;
 +}
 +
++/* v3 reports signed basis points of travel from the held contact to the
++ * corresponding endpoint, instead of emitting relative volume steps. */
++LIBINPUT_EXPORT void
++libinput_wedgewood_config_hot_edges_v3(struct libinput_device *device,
++                                      unsigned int mask,
++                                      void (*event)(unsigned int, int, unsigned int));
++
++LIBINPUT_EXPORT void
++libinput_wedgewood_config_hot_edges_v3(struct libinput_device *device,
++                                      unsigned int mask,
++                                      void (*event)(unsigned int, int, unsigned int))
++{
++	libinput_wedgewood_config_hot_edges_v2(device, mask, event);
++	struct evdev_device *evdev = evdev_device(device);
++	if (evdev->dispatch && evdev->dispatch->interface == &tp_interface)
++		tp_dispatch(evdev->dispatch)->hot_edges.absolute = true;
++}
++
  static struct evdev_dispatch_interface tp_interface = {
  	.process = tp_interface_process,
  	.suspend = tp_interface_suspend,
 diff --git a/src/evdev-mt-touchpad.h b/src/evdev-mt-touchpad.h
-index d8cb3341..87b4718d 100644
+index d8cb3341..2019bd6f 100644
 --- a/src/evdev-mt-touchpad.h
 +++ b/src/evdev-mt-touchpad.h
-@@ -596,6 +596,21 @@ struct tp_dispatch {
+@@ -596,6 +596,23 @@ struct tp_dispatch {
  	} left_handed;
  
  	usec_t last_event_time;
@@ -302,6 +343,8 @@ index d8cb3341..87b4718d 100644
 +		bool timer_initialized;
 +		bool lingering;
 +		bool armed;
++		bool absolute;
++		int last_fraction;
 +		int repeat;
 +		struct tp_touch *touch;
 +		struct device_coords anchor;
@@ -313,10 +356,10 @@ index d8cb3341..87b4718d 100644
  
  static inline struct tp_dispatch *
 diff --git a/src/libinput.sym b/src/libinput.sym
-index 8c14810e..69792e47 100644
+index 8c14810e..39c4999f 100644
 --- a/src/libinput.sym
 +++ b/src/libinput.sym
-@@ -390,3 +390,8 @@ LIBINPUT_1.31 {
+@@ -390,3 +390,9 @@ LIBINPUT_1.31 {
  	libinput_device_config_dwtp_set_timeout;
  	libinput_tablet_tool_get_name;
  } LIBINPUT_1.30;
@@ -324,4 +367,5 @@ index 8c14810e..69792e47 100644
 +LIBINPUT_WEDGEWOOD_1 {
 +	libinput_wedgewood_config_hot_edges_v1;
 +	libinput_wedgewood_config_hot_edges_v2;
++	libinput_wedgewood_config_hot_edges_v3;
 +} LIBINPUT_1.31;
